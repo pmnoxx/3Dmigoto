@@ -6,3 +6,4 @@
 - [Immediate constant words regression](HLSLDecompiler/tests/unit/constant_words.cs_5_0.hlsl)
 - [Multisample load regression](HLSLDecompiler/tests/unit/multisample_load.cs_5_0.hlsl)
 - [Consecutive add and MAD coverage](HLSLDecompiler/tests/unit/add_rounding.cs_5_0.hlsl)
+- [Typed temp regressions](HLSLDecompiler/tests/unit/): negzero_cond, mixed_movc, int_tex_float, merge_webs, int_uav, ms_info, resinfo_dims, tex_offsets

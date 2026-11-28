@@ -1093,9 +1093,10 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
         case OPCODE_DISCARD:
         {
             psInst->eBooleanTestType = DecodeInstrTestBool(*pui32Token);
-            psInst->ui32NumOperands = 2;
-            ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[0]);
-            ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[1]);
+            // Only callc has a second operand (the label); the others would decode the next instruction's token.
+            psInst->ui32NumOperands = eOpcode == OPCODE_CALLC ? 2 : 1;
+            for (uint32_t i = 0; i < psInst->ui32NumOperands; i++)
+                ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[i]);
             break;
         }
 		case OPCODE_CUSTOMDATA:
@@ -1153,6 +1154,15 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
             ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[2]);
             break;
         }
+		case OPCODE_SAMPLE_INFO:
+		{
+			// sampleinfo has a 1-bit return type (bit 11: uint), unlike resinfo's 2-bit field
+			psInst->ui32NumOperands = 2;
+			psInst->eResInfoReturnType = (pui32Token[0] & 0x800) ? RESINFO_INSTRUCTION_RETURN_UINT : RESINFO_INSTRUCTION_RETURN_FLOAT;
+			ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[0]);
+			ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[1]);
+			break;
+		}
         case OPCODE_MSAD:
         default:
         {

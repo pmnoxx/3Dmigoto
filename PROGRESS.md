@@ -4,6 +4,20 @@ Goal: IXION CSOs (`tmp/tasks/ixion_renodx/decompiled`, 3558 shaders: ps_4_0, ps_
 and recompile to working .cso. Tools in `HLSLDecompiler/tests/`: `roundtrip.py` (decompile + fxc),
 `functional.py` + `cs_runner/` (run original vs recompiled CS on WARP, compare UAVs).
 
+## Typed temps and texture ops (2026-11-28)
+
+- Float temps are now `float4 rN` and int temps `uint4 rNu`. The split is per web of connected reads and writes, which removes most `asuint`/`asfloat` casts.
+- Fixed:
+  - reflected sint/unorm formats
+  - `ld_structured` and `gather4` on int textures now produce int results
+  - `sampleinfo` is decoded, and `samplepos` is typed
+  - `Texture1D` is declared
+  - `GatherCmp` uses the right channel and the reference value is read correctly
+  - the `gather4_po`/`gather4_po_c` offset is read as `int2`
+  - legacy text reads now pick the web from the lane they read, not from lane x (a reflected `outA[r0.w]` index was going through float `r0`)
+- New unit tests: int_uav, ms_info, resinfo_dims, tex_offsets. All 21 unit tests match exactly with stripped and with reflected inputs.
+- IXION, measured before the texture-op fixes: 3,558 recompiled, 268 byte-identical. On WARP, the 537 compute shaders gave 509 exact, 19 nondeterministic and 9 mismatch results. All 9 mismatches are counter shaders that are also nondeterministic in the original. The IXION run was not repeated on the final build.
+
 ## Append and consume buffers (2026-11-27)
 
 - Counter-allocated stores and loads on `dcl_uav_structured` UAVs without an order-preserving counter now decompile to `AppendStructuredBuffer.Append(record)` and `ConsumeStructuredBuffer.Consume()`. 108 IXION compute shaders use `imm_atomic_alloc` or `imm_atomic_consume`. The new `append_consume` unit test and the other 12 unit tests all match exactly.

@@ -972,6 +972,11 @@ public:
 				char *escapePos = strchr(name, '['); if (escapePos) *escapePos = '_';
 				escapePos = strchr(name, ']'); if (escapePos) *escapePos = '_';
 				string baseName = string(name);
+				// Reflection names int/norm formats "sint2"/"unorm4"; HLSL wants "int2"/"unorm float4".
+				string fmt = format, fmtBase = fmt.substr(0, fmt.find_first_of("0123456789"));
+				if (fmtBase == "sint") fmt = "int" + fmt.substr(4);
+				else if (fmtBase == "unorm" || fmtBase == "snorm") fmt = fmtBase + " float" + fmt.substr(5);
+				strcpy_s(format, fmt.c_str());
 				map<int, string> *mNames = &mTextureNames;
 				map<int, int>    *mNamesArraySize = &mTextureNamesArraySize;
 				map<int, string> *mType = &mTextureType;
@@ -3593,6 +3598,12 @@ public:
 	// This is grim, because we add the '4' to the format by default, as we
 	// cannot determine the actual size of a declaration without reflection data.
 	// It will mostly work, but generate hand-fix errors at times.
+	// asm return-type name (float/unorm/snorm/sint/uint/...) to an HLSL element type
+	static string HlslElemType(const string &f)
+	{
+		return f == "unorm" ? "unorm float" : f == "snorm" ? "snorm float" : f == "sint" ? "int" : f == "uint" ? "uint" : "float";
+	}
+
 	void CreateRawFormat(string texType, int bufIndex)
 	{
 		char buffer[128];
@@ -3602,7 +3613,7 @@ public:
 		mTextureNames[bufIndex] = buffer;
 
 		sscanf_s(op1, "(%[^,]", format, 16);	// Match first xx of (xx,xx,xx,xx)
-		string form4 = string(format) + "4";	// Grim. Known to fail sometimes.
+		string form4 = HlslElemType(format) + "4";	// Grim. Known to fail sometimes.
 		mTextureType[bufIndex] = texType + "<" + form4 + ">";
 
 		sprintf(buffer, "%s t%d : register(t%d);\n\n", mTextureType[bufIndex].c_str(), bufIndex, bufIndex);
@@ -3667,7 +3678,25 @@ public:
 		return end;
 	}
 
-	static string LegacyTempReads(const string &s)
+	// Typed layout: rN token of a uint web is named rNu.
+	string LegacyTempName(const string &name, bool write, bool &isUint)
+	{
+		isUint = true;
+		if (!mTyped || name[0] != 'r') return name;
+		size_t e = 1;
+		while (e < name.size() && isdigit((unsigned char)name[e])) e++;
+		int reg = atoi(name.c_str() + 1);
+		// A read's slot is unknown here; the value reaching its first lane names the web.
+		if (!write && e + 1 < name.size() && name[e] == '.' && reg < mT && mCurIdx < (int)mInst->size())
+		{
+			int n = mTempIn[(size_t)mCurIdx * 4 * mT + reg * 4 + (strchr("xyzw", name[e + 1]) - "xyzw")];
+			if (n >= 0) { isUint = mWebUint[UFind(n)] != 0; return isUint ? name.substr(0, e) + "u" + name.substr(e) : name; }
+		}
+		isUint = TempUint(mCurIdx, reg, write);
+		return isUint ? name.substr(0, e) + "u" + name.substr(e) : name;
+	}
+
+	string LegacyTempReads(const string &s)
 	{
 		string out;
 		int brackets = 0;
@@ -3688,13 +3717,15 @@ public:
 			{
 				name = name.substr(0, bracket) + LegacyTempReads(name.substr(bracket));
 			}
-			out += (brackets ? "asint(" : "asfloat(") + name + ")";
+			bool u;
+			name = LegacyTempName(name, false, u);
+			out += brackets ? "asint(" + name + ")" : u ? "asfloat(" + name + ")" : name;
 			pos = end;
 		}
 		return out;
 	}
 
-	static string LegacyTempStatement(const string &line)
+	string LegacyTempStatement(const string &line)
 	{
 		size_t start = line.find_first_not_of(" \t");
 		size_t assign = line.find(" = ");
@@ -3708,7 +3739,9 @@ public:
 			size_t bracket = lhs.find('[');
 			if (bracket != string::npos)
 				lhs = lhs.substr(0, bracket) + LegacyTempReads(lhs.substr(bracket));
-			rhs = "asuint(" + rhs + ")";
+			bool u;
+			lhs = lhs.substr(0, start) + LegacyTempName(lhs.substr(start), true, u);
+			if (u) rhs = "asuint(" + rhs + ")";
 		}
 		else
 			lhs = LegacyTempReads(lhs);
@@ -4174,12 +4207,12 @@ public:
 			vector<int> lanes = lanesOf(destMask(dst0));
 			if (combined) {
 				string value = Expr(src0, lanes, W_UBITS, instructionIndex);
-				string line = "  " + translated[0] + " = " + storeCast[0] + "(" + value + ");\n";
+				string line = "  " + (mTyped ? LegacyTempReads(translated[0]) : translated[0]) + " = " + storeCast[0] + "(" + value + ");\n";
 				appendOutput(&line[0], true);
 			} else {
 				for (int component : lanes) {
 					string value = Expr(src0, vector<int>{component}, W_UBITS, instructionIndex);
-					string line = "  " + translated[component] + " = " + storeCast[component] + "(" + value + ");\n";
+					string line = "  " + (mTyped ? LegacyTempReads(translated[component]) : translated[component]) + " = " + storeCast[component] + "(" + value + ");\n";
 					appendOutput(&line[0], true);
 				}
 			}
@@ -4313,6 +4346,425 @@ public:
 	map<int, int> mTexReturnKind;
 	map<int, string> mTexDim;
 	set<int> mTgsmRaw;
+
+	// ---- Temp typing ----
+	// Each def/use web of a temp register is stored as float (rN) or uint (rNu),
+	// picked by how its values are produced and consumed, to minimize casts.
+	// mTyped == false: every temp is uint4 rN (the untyped layout).
+	bool mTyped = false, mTempsAnalyzed = false;
+	int mCurIdx = 0, mNumTemps = 0, mT = 0;
+	vector<int> mUF, mTempIn;
+	map<uint64_t, int> mNode;
+	vector<char> mWebUint;
+
+	int UFind(int a) { while (mUF[a] != a) a = mUF[a] = mUF[mUF[a]]; return a; }
+	int UJoin(int a, int b) { a = UFind(a); b = UFind(b); if (a != b) mUF[b] = a; return a; }
+	// slot: 1 + operand index for main-operand reads of typed instructions (each operand gets its own name), else 0.
+	static uint64_t NodeKey(int idx, int reg, bool w, int slot = 0) { return ((uint64_t)idx << 20) | ((uint64_t)slot << 17) | ((uint64_t)w << 16) | (uint64_t)reg; }
+	vector<char> mTypedIns;
+	int ReadSlot(int idx, int oi) { return idx >= 0 && idx < (int)mTypedIns.size() && mTypedIns[idx] ? oi + 1 : 0; }
+	int Node(int idx, int reg, bool w, int slot = 0)
+	{
+		auto it = mNode.find(NodeKey(idx, reg, w, slot));
+		if (it != mNode.end()) return it->second;
+		int n = (int)mUF.size();
+		mUF.push_back(n);
+		mNode[NodeKey(idx, reg, w, slot)] = n;
+		return n;
+	}
+
+	// Does instruction idx go through a typed emitter (temps named via OperandBase/Expr)?
+	bool IsTypedInstr(const Instruction &ins, int idx)
+	{
+		OPCODE_TYPE op = ins.eOpcode;
+		switch (op)
+		{
+		case OPCODE_LD: case OPCODE_LD_MS: case OPCODE_LD_RAW: case OPCODE_STORE_RAW:
+		case OPCODE_STORE_UAV_TYPED: case OPCODE_LD_UAV_TYPED: case OPCODE_STORE_STRUCTURED:
+			return true;
+		case OPCODE_LD_STRUCTURED:
+		{
+			const Operand &res = ins.asOperands[3];
+			return (res.eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW && mAppendConsumeUAVs.count(res.ui32RegisterNumber)) ||
+				mStructuredBufferTypes.empty();
+		}
+		case OPCODE_RESINFO: return !TranslateResinfo(ins, idx).empty();
+		case OPCODE_SAMPLE_INFO: return !SampleInfo(ins, idx).empty();
+		case OPCODE_SAMPLE_POS: return !SamplePos(ins, idx).empty();
+		default: break;
+		}
+		if ((op >= OPCODE_ATOMIC_AND && op <= OPCODE_IMM_ATOMIC_UMIN)) return true;
+		return !TranslateRaw(ins, idx).empty() || !TranslateIntOp(ins, idx).empty();
+	}
+
+	// Kind of the bits a move writes into lane c from source s (-2: follow the temp source).
+	int MoveSrcKind(const Instruction &ins, const Operand &s, int c)
+	{
+		int comp = srcComp(s, c);
+		switch (s.eType)
+		{
+		case OPERAND_TYPE_IMMEDIATE32: return immKind(immBits(s, s.iNumComponents == 4 ? comp : 0));
+		default: break;
+		}
+		if (s.eModifier != OPERAND_MODIFIER_NONE || ins.bSaturate) return K_FLT;
+		switch (s.eType)
+		{
+		case OPERAND_TYPE_TEMP: return -2;
+		case OPERAND_TYPE_CONSTANT_BUFFER:
+		{
+			if (s.eIndexRep[1] != OPERAND_INDEX_IMMEDIATE32) return K_UNK;
+			int reg = (int)s.aui32ArraySizes[0], off = (int)s.aui32ArraySizes[1];
+			auto it = mCBufferData.upper_bound((reg << 16) + off * 16 + comp * 4);
+			if (it == mCBufferData.begin()) return K_UNK;
+			--it;
+			if ((it->first >> 16) != reg) return K_UNK;
+			return isIntDataType(it->second.bt) ? K_INT : K_FLT;
+		}
+		case OPERAND_TYPE_INPUT_THREAD_ID: case OPERAND_TYPE_INPUT_THREAD_GROUP_ID:
+		case OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP: case OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED:
+		case OPERAND_TYPE_INDEXABLE_TEMP: case OPERAND_TYPE_IMMEDIATE_CONSTANT_BUFFER:
+			return K_INT;
+		default:
+			return K_UNK;
+		}
+	}
+
+	void AnalyzeTemps()
+	{
+		mTempsAnalyzed = true;
+		mTyped = false;
+		if (!mUIntTemps) return;
+		const vector<Instruction> &I = *mInst;
+		int N = (int)I.size();
+		int T = 0;
+		for (const Instruction &ins : I)
+		{
+			OPCODE_TYPE op = ins.eOpcode;
+			if (op == OPCODE_CALL || op == OPCODE_CALLC || op == OPCODE_LABEL ||
+				(op >= OPCODE_HS_DECLS && op <= OPCODE_HS_JOIN_PHASE))
+				return;
+			for (uint32_t oi = 0; oi < ins.ui32NumOperands; oi++)
+			{
+				const Operand &o = ins.asOperands[oi];
+				const Operand *ops[4] = { &o, o.psSubOperand[0], o.psSubOperand[1], o.psSubOperand[2] };
+				for (const Operand *p : ops)
+				{
+					if (!p || p->eType != OPERAND_TYPE_TEMP) continue;
+					if (!isTemp(*p) || p->ui32RegisterNumber >= 0x8000) return;
+					T = max(T, (int)p->ui32RegisterNumber + 1);
+				}
+			}
+		}
+		if (!T) return;
+		mT = T;
+
+		// Structured control flow targets.
+		vector<int> elseOf(N, -1), endOf(N, -1), loopOf(N, -1), breakTo(N, -1);
+		vector<vector<int>> cases(N);
+		vector<int> ifs, loops, breakables, switches;
+		for (int i = 0; i < N; i++)
+		{
+			switch (I[i].eOpcode)
+			{
+			case OPCODE_IF: ifs.push_back(i); break;
+			case OPCODE_ELSE: if (!ifs.empty()) elseOf[ifs.back()] = i, endOf[i] = ifs.back(); break;
+			case OPCODE_ENDIF:
+				if (!ifs.empty())
+				{
+					int f = ifs.back(); ifs.pop_back();
+					endOf[f] = i;
+					if (elseOf[f] >= 0) endOf[elseOf[f]] = i;
+				}
+				break;
+			case OPCODE_LOOP: loops.push_back(i); breakables.push_back(i); break;
+			case OPCODE_ENDLOOP:
+				if (!loops.empty()) { endOf[loops.back()] = i; loopOf[i] = loops.back(); loops.pop_back(); }
+				if (!breakables.empty()) breakables.pop_back();
+				break;
+			case OPCODE_SWITCH: switches.push_back(i); breakables.push_back(i); break;
+			case OPCODE_CASE: case OPCODE_DEFAULT: if (!switches.empty()) cases[switches.back()].push_back(i); break;
+			case OPCODE_ENDSWITCH:
+				if (!switches.empty()) { endOf[switches.back()] = i; switches.pop_back(); }
+				if (!breakables.empty()) breakables.pop_back();
+				break;
+			case OPCODE_BREAK: case OPCODE_BREAKC: if (!breakables.empty()) breakTo[i] = breakables.back(); break;
+			case OPCODE_CONTINUE: case OPCODE_CONTINUEC: if (!loops.empty()) loopOf[i] = loops.back(); break;
+			default: break;
+			}
+		}
+		auto succs = [&](int i) {
+			vector<int> s;
+			const Instruction &ins = I[i];
+			switch (ins.eOpcode)
+			{
+			case OPCODE_IF: s.push_back(i + 1); s.push_back(elseOf[i] >= 0 ? elseOf[i] + 1 : endOf[i]); break;
+			case OPCODE_ELSE: s.push_back(endOf[i]); break;
+			case OPCODE_ENDLOOP: s.push_back(loopOf[i]); break;
+			case OPCODE_BREAK: case OPCODE_BREAKC:
+				if (ins.eOpcode == OPCODE_BREAKC) s.push_back(i + 1);
+				if (breakTo[i] >= 0) s.push_back(endOf[breakTo[i]] + 1);
+				break;
+			case OPCODE_CONTINUE: case OPCODE_CONTINUEC:
+				if (ins.eOpcode == OPCODE_CONTINUEC) s.push_back(i + 1);
+				if (loopOf[i] >= 0) s.push_back(loopOf[i]);
+				break;
+			case OPCODE_RET: break;
+			case OPCODE_SWITCH:
+			{
+				bool dflt = false;
+				for (int c : cases[i]) { s.push_back(c); dflt |= I[c].eOpcode == OPCODE_DEFAULT; }
+				if (!dflt) s.push_back(endOf[i]);
+				break;
+			}
+			default: s.push_back(i + 1); break;
+			}
+			vector<int> r;
+			for (int x : s) if (x >= 0 && x < N) r.push_back(x);
+			return r;
+		};
+
+		mUF.clear(); mNode.clear();
+		vector<char> &typed = mTypedIns;
+		typed.assign(N, 0);
+		int saveIdx = mCurIdx;
+		for (int i = 0; i < N; i++) { mCurIdx = i; typed[i] = IsTypedInstr(I[i], i); }
+		mCurIdx = saveIdx;
+
+		// Read/write nodes per instruction and register.
+		struct Access { int reg; int compMask; bool write; int slot; };
+		vector<vector<Access>> acc(N);
+		for (int i = 0; i < N; i++)
+		{
+			const Instruction &ins = I[i];
+			int nd = numDests(ins), lanes = typed[i] ? laneMaskFor(ins) : 0xF;
+			for (uint32_t oi = 0; oi < ins.ui32NumOperands; oi++)
+			{
+				const Operand &o = ins.asOperands[oi];
+				for (int k = 0; k < 3; k++)
+					if (o.psSubOperand[k] && isTemp(*o.psSubOperand[k]))
+						acc[i].push_back({ (int)o.psSubOperand[k]->ui32RegisterNumber, 1 << srcComp(*o.psSubOperand[k], 0), false, 0 });
+				if (!isTemp(o)) continue;
+				if ((int)oi < nd) { acc[i].push_back({ (int)o.ui32RegisterNumber, destMask(o), true, 0 }); continue; }
+				int m = 0;
+				for (int l = 0; l < 4; l++) if (lanes & (1 << l)) m |= 1 << srcComp(o, l);
+				acc[i].push_back({ (int)o.ui32RegisterNumber, m, false, ReadSlot(i, (int)oi) });
+			}
+			for (const Access &a : acc[i]) Node(i, a.reg, a.write, a.slot);
+			if (!typed[i])	// text emitters: reads and writes of a register share one name
+				for (const Access &a : acc[i])
+					if (mNode.count(NodeKey(i, a.reg, !a.write))) UJoin(Node(i, a.reg, true), Node(i, a.reg, false));
+		}
+
+		// Reaching definitions per component; merges join the webs.
+		int S = 4 * T;
+		mTempIn.assign((size_t)N * S, -1);
+		vector<int> out(S);
+		vector<char> queued(N, 0);
+		vector<int> work;
+		for (int i = N - 1; i >= 0; i--) { work.push_back(i); queued[i] = 1; }
+		while (!work.empty())
+		{
+			int i = work.back(); work.pop_back(); queued[i] = 0;
+			copy(mTempIn.begin() + (size_t)i * S, mTempIn.begin() + (size_t)(i + 1) * S, out.begin());
+			for (const Access &a : acc[i])
+				if (a.write)
+					for (int c = 0; c < 4; c++) if (a.compMask & (1 << c)) out[a.reg * 4 + c] = Node(i, a.reg, true);
+			for (int s : succs(i))
+			{
+				bool changed = false;
+				int *in = &mTempIn[(size_t)s * S];
+				for (int k = 0; k < S; k++)
+				{
+					if (out[k] < 0) continue;
+					if (in[k] < 0) { in[k] = out[k]; changed = true; }
+					else if (UFind(in[k]) != UFind(out[k])) { in[k] = UJoin(in[k], out[k]); changed = true; }
+				}
+				if (changed && !queued[s]) { queued[s] = 1; work.push_back(s); }
+			}
+		}
+		for (int i = 0; i < N; i++)
+			for (const Access &a : acc[i])
+				if (!a.write)
+					for (int c = 0; c < 4; c++)
+						if ((a.compMask & (1 << c)) && mTempIn[(size_t)i * S + a.reg * 4 + c] >= 0)
+							UJoin(Node(i, a.reg, false, a.slot), mTempIn[(size_t)i * S + a.reg * 4 + c]);
+
+		// Per-web facts.
+		int W = (int)mUF.size();
+		vector<char> intDef(W), fltDef(W), intUse(W), fltUse(W), storeUse(W), idxUse(W);
+		vector<vector<int>> movSrc(W);
+		for (int i = 0; i < N; i++)
+		{
+			const Instruction &ins = I[i];
+			int nd = numDests(ins);
+			OPCODE_TYPE op = ins.eOpcode;
+			for (uint32_t oi = 0; oi < ins.ui32NumOperands; oi++)
+			{
+				const Operand &o = ins.asOperands[oi];
+				for (int k = 0; k < 3; k++)
+					if (o.psSubOperand[k] && isTemp(*o.psSubOperand[k]))
+						idxUse[UFind(Node(i, o.psSubOperand[k]->ui32RegisterNumber, false))] = 1;
+				if (!isTemp(o)) continue;
+				int reg = (int)o.ui32RegisterNumber;
+				if ((int)oi < nd)
+				{
+					int w = UFind(Node(i, reg, true));
+					for (int c : lanesOf(destMask(o)))
+					{
+						int k;
+						if (op == OPCODE_MOV || op == OPCODE_MOVC || op == OPCODE_SWAPC)
+						{
+							vector<int> srcs;
+							if (op == OPCODE_MOV) srcs = { 1 };
+							else if (op == OPCODE_MOVC) srcs = { 2, 3 };
+							else srcs = { 3, 4 };
+							for (int s : srcs)
+							{
+								const Operand &so = ins.asOperands[s];
+								k = MoveSrcKind(ins, so, c);
+								if (k == -2) movSrc[w].push_back(Node(i, so.ui32RegisterNumber, false, ReadSlot(i, s)));
+								else if (k == K_INT) intDef[w] = 1;
+								else if (k == K_FLT) fltDef[w] = 1;
+							}
+							continue;
+						}
+						// Legacy (reflection) structured loads copy the member's own type, which may be int: keep their bits in a uint temp.
+						// shortcut: all members go uint, even float ones; use mStructuredBufferTypes member types if readability matters.
+						if (op == OPCODE_LD_RAW || op == OPCODE_LD_STRUCTURED) k = typed[i] ? K_UNK : K_INT;
+						else k = ResultKind(i, (int)oi, c, 0);
+						// x & 0x80000000-style masks yield -0.0, which fxc folds to 0 when tested through a float temp.
+						if (op == OPCODE_AND)
+							for (uint32_t s = 1; s < ins.ui32NumOperands; s++)
+								if (ins.asOperands[s].eType == OPERAND_TYPE_IMMEDIATE32 &&
+									(immBits(ins.asOperands[s], srcComp(ins.asOperands[s], c)) & 0x80000000u))
+									k = K_INT;
+						if (k == K_INT) intDef[w] = 1;
+						else if (k == K_FLT) fltDef[w] = 1;
+					}
+					continue;
+				}
+				int r = UFind(Node(i, reg, false, ReadSlot(i, (int)oi)));
+				int u = UseClass(ins, oi);
+				if (u == K_INT) intUse[r] = 1;
+				else if (u == K_FLT) fltUse[r] = 1;
+				if (((op == OPCODE_STORE_RAW || op == OPCODE_STORE_UAV_TYPED) && oi == 2) ||
+					(op == OPCODE_STORE_STRUCTURED && oi == 3))
+					storeUse[r] = 1;
+			}
+		}
+		// Merge facts onto roots (webs may have been joined after facts were recorded).
+		for (int n = 0; n < W; n++)
+		{
+			int r = UFind(n);
+			if (r == n) continue;
+			intDef[r] |= intDef[n]; fltDef[r] |= fltDef[n]; intUse[r] |= intUse[n]; fltUse[r] |= fltUse[n];
+			storeUse[r] |= storeUse[n]; idxUse[r] |= idxUse[n];
+			movSrc[r].insert(movSrc[r].end(), movSrc[n].begin(), movSrc[n].end());
+		}
+		mWebUint.assign(W, 0);
+		for (bool changed = true; changed;)
+		{
+			changed = false;
+			for (int n = 0; n < W; n++)
+			{
+				if (UFind(n) != n || mWebUint[n]) continue;
+				bool srcUint = false;
+				for (int s : movSrc[n]) srcUint |= mWebUint[UFind(s)] != 0;
+				bool u = intDef[n] || idxUse[n] || srcUint ||
+					(!fltDef[n] && movSrc[n].empty() && (!fltUse[n] || intUse[n] || storeUse[n]));
+				if (u) { mWebUint[n] = 1; changed = true; }
+			}
+		}
+		mTyped = true;
+	}
+
+	bool TempUint(int idx, int reg, bool write, int slot = 0)
+	{
+		if (!mTyped) return true;
+		auto it = mNode.find(NodeKey(idx, reg, write, slot));
+		if (it == mNode.end()) it = mNode.find(NodeKey(idx, reg, write));
+		if (it == mNode.end()) it = mNode.find(NodeKey(idx, reg, !write));
+		if (it != mNode.end()) return mWebUint[UFind(it->second)] != 0;
+		// Register not among the instruction's operands: use the value reaching it.
+		if (idx >= 0 && idx < (int)mInst->size() && reg < mT)
+			for (int c = 0; c < 4; c++)
+			{
+				int n = mTempIn[(size_t)idx * 4 * mT + reg * 4 + c];
+				if (n >= 0) return mWebUint[UFind(n)] != 0;
+			}
+		return false;
+	}
+
+	// Index of o among the instruction's main operands; emitters pass copies (e.g. MoveExpr drops the modifier),
+	// so fall back to matching fields. Equal operands read the same reaching defs, so any match names correctly.
+	int OperandIndex(const Operand &o, int idx)
+	{
+		const Instruction &ins = (*mInst)[idx];
+		int n = (int)ins.ui32NumOperands;
+		if (&o >= &ins.asOperands[0] && &o < &ins.asOperands[0] + n) return (int)(&o - &ins.asOperands[0]);
+		for (int i = 0; i < n; i++)
+		{
+			const Operand &a = ins.asOperands[i];
+			if (a.eType == o.eType && a.ui32RegisterNumber == o.ui32RegisterNumber && a.eSelMode == o.eSelMode &&
+				a.ui32CompMask == o.ui32CompMask && a.ui32Swizzle == o.ui32Swizzle &&
+				!memcmp(a.aui32Swizzle, o.aui32Swizzle, sizeof(a.aui32Swizzle)) && a.psSubOperand[0] == o.psSubOperand[0])
+				return i;
+		}
+		return -1;
+	}
+
+	bool OperandIsDest(const Operand &o, int idx)
+	{
+		int oi = OperandIndex(o, idx);
+		return oi >= 0 && oi < numDests((*mInst)[idx]);
+	}
+
+	// Storage of a temp/x/icb operand read or written at instruction idx is uint.
+	bool OpUint(const Operand &o, int idx)
+	{
+		if (o.eType != OPERAND_TYPE_TEMP) return true;
+		int oi = OperandIndex(o, idx);
+		bool dest = oi >= 0 && oi < numDests((*mInst)[idx]);
+		return TempUint(idx, (int)o.ui32RegisterNumber, dest, oi >= 0 && !dest ? ReadSlot(idx, oi) : 0);
+	}
+
+	bool DestUint(const Operand &d)
+	{
+		return mUIntTemps && (d.eType == OPERAND_TYPE_INDEXABLE_TEMP || (d.eType == OPERAND_TYPE_TEMP && OpUint(d, mCurIdx)));
+	}
+
+	// Replace the dcl_temps marker: float4 rN, plus uint4 rNu for registers with uint webs.
+	void WriteTempDecl()
+	{
+		static const string marker = "//@@DCLTEMPS@@\n";
+		auto at = search(mOutput.begin(), mOutput.end(), marker.begin(), marker.end());
+		if (at == mOutput.end()) return;
+		vector<char> isUint(mNumTemps, mTyped ? 0 : 1);
+		if (mTyped)
+			for (auto &kv : mNode)
+			{
+				int reg = (int)(kv.first & 0xFFFF);
+				if (reg < mNumTemps && mWebUint[UFind(kv.second)]) isUint[reg] = 1;
+			}
+		string f, u;
+		for (int i = 0; i < mNumTemps; i++)
+		{
+			if (!mTyped) u += "r" + to_string(i) + ",";
+			else
+			{
+				f += "r" + to_string(i) + ",";
+				if (isUint[i]) u += "r" + to_string(i) + "u,";
+			}
+		}
+		string decl;
+		if (!f.empty()) decl += "  float4 " + f.substr(0, f.size() - 1) + ";\n";
+		if (!u.empty()) decl += "  uint4 " + u.substr(0, u.size() - 1) + ";\n";
+		size_t off = at - mOutput.begin();
+		mOutput.erase(at, at + marker.size());
+		mOutput.insert(mOutput.begin() + off, decl.begin(), decl.end());
+	}
+
+	string TempName(int reg, bool uint) { return "r" + to_string(reg) + (mTyped && uint ? "u" : ""); }
 
 	static uint32_t immBits(const Operand &o, int c) { uint32_t u; memcpy(&u, &o.afImmediates[c], 4); return u; }
 
@@ -4451,11 +4903,12 @@ public:
 		case OPCODE_IMM_ATOMIC_EXCH: case OPCODE_IMM_ATOMIC_CMP_EXCH: case OPCODE_IMM_ATOMIC_IMAX:
 		case OPCODE_IMM_ATOMIC_IMIN: case OPCODE_IMM_ATOMIC_UMAX: case OPCODE_IMM_ATOMIC_UMIN:
 			return K_INT;
-		case OPCODE_RESINFO:
+		case OPCODE_RESINFO: case OPCODE_SAMPLE_INFO:
 			return ins.eResInfoReturnType == RESINFO_INSTRUCTION_RETURN_UINT ? K_INT : K_FLT;
-		case OPCODE_LD: case OPCODE_LD_MS:
+		case OPCODE_LD: case OPCODE_LD_MS: case OPCODE_GATHER4: case OPCODE_GATHER4_PO:
 		{
-			const Operand &r = ins.asOperands[2];
+			// gather4 also works on int textures; gather4_po has an extra offset operand before the resource
+			const Operand &r = ins.asOperands[ins.eOpcode == OPCODE_GATHER4_PO ? 3 : 2];
 			auto it = mTexReturnKind.find(r.ui32RegisterNumber);
 			return (r.eType == OPERAND_TYPE_RESOURCE && it != mTexReturnKind.end()) ? it->second : K_FLT;
 		}
@@ -4552,8 +5005,8 @@ public:
 		case OPCODE_ITOF: case OPCODE_UTOF: case OPCODE_F16TOF32: case OPCODE_AND: case OPCODE_SWITCH:
 			return K_INT;
 		case OPCODE_LD: case OPCODE_LD_MS: case OPCODE_LD_RAW: case OPCODE_LD_UAV_TYPED:
-		case OPCODE_LD_STRUCTURED: case OPCODE_RESINFO: case OPCODE_BUFINFO:
-			return K_INT;		// addresses / mip levels
+		case OPCODE_LD_STRUCTURED: case OPCODE_RESINFO: case OPCODE_BUFINFO: case OPCODE_SAMPLE_POS:
+			return K_INT;		// addresses / mip levels / sample index
 		case OPCODE_STORE_RAW: case OPCODE_STORE_UAV_TYPED:
 			return opIdx == 1 ? K_INT : K_UNK;
 		case OPCODE_STORE_STRUCTURED:
@@ -4709,7 +5162,7 @@ public:
 		switch (o.eType)
 		{
 		case OPERAND_TYPE_TEMP:
-			if (isTemp(o)) { sprintf_s(buf, "r%d", o.ui32RegisterNumber); return buf; }
+			if (isTemp(o)) return TempName(o.ui32RegisterNumber, OpUint(o, idx));
 			return "r" + IndexExpr(o, 0, idx);
 		case OPERAND_TYPE_INPUT:
 			if (o.iIndexDims == 1 && o.eIndexRep[0] == OPERAND_INDEX_IMMEDIATE32) { sprintf_s(buf, "v%d", o.aui32ArraySizes[0]); return ci(buf); }
@@ -4870,6 +5323,13 @@ public:
 			string nat = base + swz;
 			if (mUIntTemps && (isTempDest(o) || o.eType == OPERAND_TYPE_IMMEDIATE_CONSTANT_BUFFER))
 			{
+				if (!OpUint(o, idx))	// float temp
+				{
+					if (want == W_FLT) return applyMod(o, nat);
+					if (o.eModifier == OPERAND_MODIFIER_NEG)
+						return "(" + vecType("uint", m) + ")(-(" + vecType("int", m) + ")asuint(" + nat + "))";
+					return "asuint(" + nat + ")";
+				}
 				if (want == W_FLT) return applyMod(o, "asfloat(" + nat + ")");
 				if (o.eModifier == OPERAND_MODIFIER_NEG)
 					return "(" + vecType("uint", m) + ")(-(" + vecType("int", m) + ")" + nat + ")";
@@ -4940,7 +5400,7 @@ public:
 		{
 			a.push_back({compName(l)[0], BitsResult(d, srcFor(l))});
 		}
-		return out + LaneAssign(dn, a, mUIntTemps ? "uiDest" : "fDest");
+		return out + LaneAssign(dn, a, DestUint(d) ? "uiDest" : "fDest");
 	}
 
 	string ResName(const Operand &o)
@@ -5031,7 +5491,7 @@ public:
 		info.dim = dim;
 		info.dims = typedDims(dim);
 		info.isFloat = f == "float" || f == "unorm" || f == "snorm";
-		info.elemType = f == "unorm" ? "unorm float" : f == "snorm" ? "snorm float" : f == "sint" ? "int" : f == "uint" ? "uint" : "float";
+		info.elemType = HlslElemType(f);
 		auto ei = mTypedUAVElems.find(r);
 		int n = ei == mTypedUAVElems.end() ? 4 : ei->second < 0 ? 1 : ei->second;
 		if (ei != mTypedUAVElems.end() && ei->second < 0) info.isFloat = false;
@@ -5239,7 +5699,7 @@ public:
 			string v = n > 1 ? val + "." + compName(c) : (c ? string("0") : val);
 			a.push_back({compName(l)[0], isFloat ? FloatResult(d, v) : BitsResult(d, "asuint(" + v + ")")});
 		}
-		return LaneAssign(dn, a, mUIntTemps ? "uiDest" : "fDest");
+		return LaneAssign(dn, a, DestUint(d) ? "uiDest" : "fDest");
 	}
 
 	// Atomic destination: returns the lvalue (or, for raw UAVs, empty string with method form in rawObj/rawAddr).
@@ -5339,12 +5799,12 @@ public:
 
 	string BitsResult(const Operand &d, const string &bits)
 	{
-		return mUIntTemps && isTempDest(d) ? bits : "asfloat(" + bits + ")";
+		return DestUint(d) ? bits : "asfloat(" + bits + ")";
 	}
 
 	string FloatResult(const Operand &d, const string &value)
 	{
-		return mUIntTemps && isTempDest(d) ? "asuint(" + value + ")" : value;
+		return DestUint(d) ? "asuint(" + value + ")" : value;
 	}
 
 	string IntStore(const Operand &d, int idx, const string &uexpr)
@@ -5509,6 +5969,8 @@ public:
 
 	static string Sat(const Instruction &ins, const string &e) { return ins.bSaturate ? "saturate(" + e + ")" : e; }
 
+	bool FloatTempDest(const Operand &d) { return d.eType == OPERAND_TYPE_TEMP && !DestUint(d); }
+
 	// All-ones / zero mask from a bool expression.
 	static string MaskBits(const string &b, int n)
 	{
@@ -5532,6 +5994,43 @@ public:
 		bool structured = type.find("StructuredBuffer") != string::npos;
 		string args = structured ? "uiDest.x, uiDest.y" : "uiDest.x";
 		return "  " + ResName(r) + ".GetDimensions(" + args + ");\n" + IntStore(d, idx, "uiDest.x");
+	}
+
+	// sampleinfo: (sample count, 0, 0, 0) swizzled by the resource operand; 0 for non-MS textures.
+	string SampleInfo(const Instruction &ins, int idx)
+	{
+		const Operand &d = ins.asOperands[0], &t = ins.asOperands[1];
+		string out = "  uiDest = 0;\n";
+		if (t.eType == OPERAND_TYPE_RASTERIZER)
+			out += "  uiDest.x = GetRenderTargetSampleCount();\n";
+		else if (t.eType == OPERAND_TYPE_RESOURCE)
+		{
+			auto it = mTexDim.find(t.ui32RegisterNumber);
+			if (it == mTexDim.end()) return "";
+			if (!strncmp(it->second.c_str(), "texture2dmsarray", 16))
+				out += "  " + ResName(t) + ".GetDimensions(uiDest.y, uiDest.z, uiDest.w, uiDest.x);\n  uiDest.yzw = 0;\n";
+			else if (!strncmp(it->second.c_str(), "texture2dms", 11))
+				out += "  " + ResName(t) + ".GetDimensions(uiDest.y, uiDest.z, uiDest.x);\n  uiDest.yz = 0;\n";
+		}
+		else return "";
+		vector<int> lanes = lanesOf(destMask(d));
+		string sw = ".";
+		for (int l : lanes) sw += compName(srcComp(t, l));
+		if (ins.eResInfoReturnType == RESINFO_INSTRUCTION_RETURN_UINT) return out + IntStore(d, idx, "uiDest" + sw);
+		return out + "  " + DestLhs(d, idx, op1) + " = " + FloatResult(d, "(" + vecType("float", (int)lanes.size()) + ")uiDest" + sw) + ";\n";
+	}
+
+	// samplepos: (x, y, 0, 0) of sample index src2, swizzled by the resource operand.
+	string SamplePos(const Instruction &ins, int idx)
+	{
+		const Operand &d = ins.asOperands[0], &t = ins.asOperands[1];
+		string i = Expr(ins.asOperands[2], vector<int>{0}, W_UNUM, idx), pos;
+		if (t.eType == OPERAND_TYPE_RASTERIZER) pos = "GetRenderTargetSamplePosition(" + i + ")";
+		else if (t.eType == OPERAND_TYPE_RESOURCE) pos = ResName(t) + ".GetSamplePosition(" + i + ")";
+		else return "";
+		string sw = ".";
+		for (int l : lanesOf(destMask(d))) sw += compName(srcComp(t, l));
+		return "  fDest = float4(" + pos + ", 0, 0);\n  " + DestLhs(d, idx, op1) + " = " + FloatResult(d, "fDest" + sw) + ";\n";
 	}
 
 	string MoveExpr(const Operand &o, const vector<int> &lanes, int idx)
@@ -5588,7 +6087,7 @@ public:
 			string value = Expr(ins.asOperands[1], lanes, W_FLT, idx) + " + " +
 				Expr(ins.asOperands[2], lanes, W_FLT, idx);
 			return "  {\n    precise " + vecType("float", (int)lanes.size()) + " sum = " +
-				Sat(ins, value) + ";\n    " + DestLhs(d, idx, op1) + " = asuint(sum);\n  }\n";
+				Sat(ins, value) + ";\n    " + DestLhs(d, idx, op1) + " = " + FloatResult(d, "sum") + ";\n  }\n";
 		}
 		case OPCODE_MAD:
 		{
@@ -5617,12 +6116,13 @@ public:
 			string input = Expr(a, lanes, W_FLT, idx);
 			string value = Sat(ins, "dot(" + input + ", " + input + ")");
 			return "  { precise float lengthSquared = " + value + "; " +
-				DestLhs(d, idx, op1) + " = asuint(lengthSquared); }\n";
+				DestLhs(d, idx, op1) + " = " + FloatResult(d, "lengthSquared") + "; }\n";
 		}
 		case OPCODE_MOV:
 		{
 			const Operand &d = ins.asOperands[0];
 			if (!isTempDest(d)) return "";
+			if (FloatTempDest(d)) return "  " + DestLhs(d, idx, op1) + " = " + Sat(ins, Expr(ins.asOperands[1], lanesD(0), W_FLT, idx)) + ";\n";
 			return "  " + DestLhs(d, idx, op1) + " = " + MoveResult(ins, d, MoveExpr(ins.asOperands[1], lanesD(0), idx)) + ";\n";
 		}
 		case OPCODE_MOVC:
@@ -5630,6 +6130,8 @@ public:
 			const Operand &d = ins.asOperands[0];
 			vector<int> l = lanesD(0);
 			string c = Expr(ins.asOperands[1], l, W_UBITS, idx);
+			if (FloatTempDest(d))
+				return "  " + DestLhs(d, idx, op1) + " = " + Sat(ins, "(" + c + " != 0) ? " + Expr(ins.asOperands[2], l, W_FLT, idx) + " : " + Expr(ins.asOperands[3], l, W_FLT, idx)) + ";\n";
 			string e = "(" + c + " != 0) ? " + MoveExpr(ins.asOperands[2], l, idx) + " : " + MoveExpr(ins.asOperands[3], l, idx);
 			return "  " + DestLhs(d, idx, op1) + " = " + MoveResult(ins, d, e) + ";\n";
 		}
@@ -5642,15 +6144,17 @@ public:
 				vector<int> l = lanesOf(destMask(d));
 				int n = (int)l.size();
 				string c = "(" + Expr(ins.asOperands[2], l, W_UBITS, idx) + " != 0)";
-				string a = MoveExpr(ins.asOperands[3], l, idx);
-				string b = MoveExpr(ins.asOperands[4], l, idx);
+				bool f = FloatTempDest(d);
+				string a = f ? Expr(ins.asOperands[3], l, W_FLT, idx) : MoveExpr(ins.asOperands[3], l, idx);
+				string b = f ? Expr(ins.asOperands[4], l, W_FLT, idx) : MoveExpr(ins.asOperands[4], l, idx);
 				// dest0 = c ? b : a, dest1 = c ? a : b
 				string v = first ? c + " ? " + b + " : " + a : c + " ? " + a + " : " + b;
-				return string("    ") + vecType("uint", n) + (first ? " sw0" : " sw1") + " = " + v + ";\n";
+				return string("    ") + vecType(f ? "float" : "uint", n) + (first ? " sw0" : " sw1") + " = " + v + ";\n";
 			};
+			auto store = [&](const Operand &d, const char *sw) { return FloatTempDest(d) ? Sat(ins, sw) : MoveResult(ins, d, sw); };
 			out += part(d0, op1, true) + part(d1, op2, false);
-			if (d0.eType != OPERAND_TYPE_NULL) out += "    " + DestLhs(d0, idx, op1) + " = " + MoveResult(ins, d0, "sw0") + ";\n";
-			if (d1.eType != OPERAND_TYPE_NULL) out += "    " + DestLhs(d1, idx, op2) + " = " + MoveResult(ins, d1, "sw1") + ";\n";
+			if (d0.eType != OPERAND_TYPE_NULL) out += "    " + DestLhs(d0, idx, op1) + " = " + store(d0, "sw0") + ";\n";
+			if (d1.eType != OPERAND_TYPE_NULL) out += "    " + DestLhs(d1, idx, op2) + " = " + store(d1, "sw1") + ";\n";
 			return out + "  }\n";
 		}
 		case OPCODE_EQ: case OPCODE_NE: case OPCODE_LT: case OPCODE_GE:
@@ -5703,6 +6207,8 @@ public:
 		case OPCODE_DISCARD: return "  if (" + TestCond(ins, idx) + ") discard;\n";
 		case OPCODE_SWITCH: return "  switch ((int)" + Expr(ins.asOperands[0], lanesN(1), W_UBITS, idx) + ") {\n";
 		case OPCODE_BUFINFO: return BufInfo(ins, idx);
+		case OPCODE_SAMPLE_INFO: return SampleInfo(ins, idx);
+		case OPCODE_SAMPLE_POS: return SamplePos(ins, idx);
 		default: return "";
 		}
 	}
@@ -5722,11 +6228,13 @@ public:
 		size_t inst_count = instructions->size();
 		mInst = instructions;
 		mUIntTemps = !shader->dx9Shader;
+		mTempsAnalyzed = mTyped = false;
 		PrescanInstructions();
 
 		while (pos < size && iNr < inst_count)
 		{
 			Instruction *instr = &(*instructions)[iNr];
+			mCurIdx = (int)iNr;
 
 			// Now ignore '#line' or 'undecipherable' debug info (DefenseGrid2)
 			if (!strncmp(c + pos, "#line", 5) ||
@@ -6013,7 +6521,7 @@ public:
 			// as the most common use case. But only for this case where the game is being hostile.
 			// It will probably require hand tuning to correct usage of those texture registers.
 			// Also unlikely to work for the (mixed,mixed,mixed,mixed) case.  <mixed4> will be wrong.
-			else if (!strcmp(statement, "dcl_resource_texture2d"))
+			else if (!strcmp(statement, "dcl_resource_texture2d") || !strcmp(statement, "dcl_resource_texture1d"))
 			{
 				if (op2[0] == 't')
 				{
@@ -6027,7 +6535,7 @@ public:
 					map<int, string>::iterator i = mTextureNames.find(bufIndex);
 					if (i == mTextureNames.end())
 					{
-						CreateRawFormat("Texture2D", bufIndex);
+						CreateRawFormat(statement[20] == '1' ? "Texture1D" : "Texture2D", bufIndex);
 					}
 				}
 			}
@@ -6093,7 +6601,7 @@ public:
 
 						char format[16];
 						sscanf_s(op1, "(%[^,]", format, 16);	// Match first xx of (xx,xx,xx,xx)
-						string form4 = string(format) + "4";
+						string form4 = HlslElemType(format) + "4";
 						mTextureType[bufIndex] = string(msType) + "<" + form4 + ">";
 
 						if (dim == 0)
@@ -6248,6 +6756,12 @@ public:
 					mOutput.insert(mOutput.begin() + (pos - mOutput.data()), buffer, buffer + strlen(buffer));
 				}
 			}
+			else if (!strcmp(statement, "dcl_temps") && mUIntTemps)
+			{
+				sscanf_s(c + pos, "%s %d", statement, UCOUNTOF(statement), &mNumTemps);
+				const char *decl = "//@@DCLTEMPS@@\n  uint4 bitmask, uiDest;\n  float4 fDest;\n\n";
+				mOutput.insert(mOutput.end(), decl, decl + strlen(decl));
+			}
 			else if (!strcmp(statement, "dcl_temps"))
 			{
 				const char *varDecl = mUIntTemps ? "  uint4 " : "  float4 ";
@@ -6347,6 +6861,7 @@ public:
 			}//dx9
 			else
 			{
+				if (!mTempsAnalyzed) AnalyzeTemps();
 				string rawT = TranslateRaw(*instr, iNr);
 				if (!rawT.empty()) appendOutput(&rawT[0], true);
 				else switch (instr->eOpcode)
@@ -7881,15 +8396,17 @@ public:
 						sscanf_s(op3, "t%d.", &textureId);
 						sscanf_s(op4, "s%d", &samplerId);
 						truncateTexturePos(op2, mTextureType[textureId].c_str());
+						applySwizzle(".x", fixImm(op5, instr->asOperands[4]));
+						string method = string("GatherCmp") + (GatherMethod(instr->asOperands[3]) + 6);	// Gather<Ch> -> GatherCmp<Ch>
 						if (!instr->bAddressOffset)
-							sprintf(buffer, "  %s = %s.GatherCmp(%s, %s, %s)%s;\n", writeTarget(op1),
-								mTextureNames[textureId].c_str(), mSamplerComparisonNames[samplerId].c_str(), ci(op2).c_str(), ci(op5).c_str(), strrchr(op3, '.'));
+							sprintf(buffer, "  %s = %s.%s(%s, %s, %s)%s;\n", writeTarget(op1),
+								mTextureNames[textureId].c_str(), method.c_str(), mSamplerComparisonNames[samplerId].c_str(), ci(op2).c_str(), ci(op5).c_str(), strrchr(op3, '.'));
 						else
 						{
 							int offsetx = 0, offsety = 0, offsetz = 0;
 							sscanf_s(statement, "gather4_c_aoffimmi_indexable(%d,%d,%d", &offsetx, &offsety, &offsetz);
-							sprintf(buffer, "  %s = %s.GatherCmp(%s, %s, %s, int2(%d,%d))%s;\n", writeTarget(op1),
-								mTextureNames[textureId].c_str(), mSamplerComparisonNames[samplerId].c_str(), ci(op2).c_str(), ci(op5).c_str(),
+							sprintf(buffer, "  %s = %s.%s(%s, %s, %s, int2(%d,%d))%s;\n", writeTarget(op1),
+								mTextureNames[textureId].c_str(), method.c_str(), mSamplerComparisonNames[samplerId].c_str(), ci(op2).c_str(), ci(op5).c_str(),
 								offsetx, offsety, strrchr(op3, '.'));
 						}
 						appendOutput(buffer);
@@ -7911,7 +8428,7 @@ public:
 						sscanf_s(op5, "s%d", &samplerId);
 						truncateTexturePos(op2, mTextureType[textureId].c_str());
 						sprintf(buffer, "  %s = %s.Gather(%s, %s, %s)%s;\n", writeTarget(op1), mTextureNames[textureId].c_str(), 
-							mSamplerNames[samplerId].c_str(), ci(op2).c_str(), ci(op3).c_str(), strrchr(op4, '.'));
+							mSamplerNames[samplerId].c_str(), ci(op2).c_str(), ("(int2)" + Expr(instr->asOperands[2], lanesN(2), W_UBITS, iNr)).c_str(), strrchr(op4, '.'));
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7928,8 +8445,10 @@ public:
 						sscanf_s(op4, "t%d.", &textureId);
 						sscanf_s(op5, "s%d", &samplerId);
 						truncateTexturePos(op2, mTextureType[textureId].c_str());
-						sprintf(buffer, "  %s = %s.GatherCmp(%s, %s, %s, %s)%s;\n", writeTarget(op1), mTextureNames[textureId].c_str(), 
-							mSamplerComparisonNames[samplerId].c_str(), ci(op2).c_str(), ci(op6).c_str(), ci(op3).c_str(), strrchr(op4, '.'));
+						applySwizzle(".x", fixImm(op6, instr->asOperands[5]));
+						string method = string("GatherCmp") + (GatherMethod(instr->asOperands[4]) + 6);
+						sprintf(buffer, "  %s = %s.%s(%s, %s, %s, %s)%s;\n", writeTarget(op1), mTextureNames[textureId].c_str(), method.c_str(),
+							mSamplerComparisonNames[samplerId].c_str(), ci(op2).c_str(), ci(op6).c_str(), ("(int2)" + Expr(instr->asOperands[2], lanesN(2), W_UBITS, iNr)).c_str(), strrchr(op4, '.'));
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7971,7 +8490,15 @@ public:
 						}
 						const char *swizzle = strrchr(op3, '.');
 						string value = mTextureNames[textureId] + ".Load(" + args + ")" + (swizzle ? swizzle : "");
-						string line = "  " + string(writeTarget(op1)) + " = " + BitsResult(dst, "asuint(" + value + ")") + ";\n";
+						string lhs = writeTarget(op1), rhs = BitsResult(dst, "asuint(" + value + ")");
+						if (FloatTempDest(dst))
+						{
+							bool u;
+							lhs = LegacyTempName(lhs, true, u);
+							rhs = ResultKind(iNr, 0, 0, 0) == K_INT ? "asfloat(asuint(" + value + "))" : value;
+						}
+						else if (mTyped && dst.eType == OPERAND_TYPE_TEMP) { bool u; lhs = LegacyTempName(lhs, true, u); }
+						string line = "  " + lhs + " = " + rhs + ";\n";
 						appendOutput(&line[0], true);
 						removeBoolean(op1);
 						break;
@@ -8492,6 +9019,7 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 		if (!params.ZeroOutput)
 		{
 			d.ParseCode(shader, params.decompiled, params.decompiledSize);
+			d.WriteTempDecl();
 		}
 		else
 		{
