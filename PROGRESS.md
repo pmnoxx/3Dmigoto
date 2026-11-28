@@ -22,6 +22,13 @@ IXION uses neither of these: all 3,558 of its shaders decompile, and both bugs m
 
 ### Unsupported DXBC opcodes
 
+**Opcode coverage: 88.7% decoded (205 of 231), 82.3% decoded and decompiled (190 of 231).**
+
+- The 231 opcodes are the non-reserved opcodes in `tokens.h` plus the 16 D3D11.2 tiled-resource opcodes, which `tokens.h` lacks.
+- "Decompiled" means the decompiler has a case for the opcode. Declarations count as decompiled once they are decoded, because the decompiler handles them by their text.
+- This measures coverage only, not correctness.
+- The script prints the `COVERAGE` line, so re-run it to refresh these numbers.
+
 This list compares the opcode enum in `tokens.h` with the case labels in `decode.cpp` and `DecompileHLSL.cpp`. The script that builds it is [tests/unsupported_ops.py](HLSLDecompiler/tests/unsupported_ops.py), run as `python -I HLSLDecompiler/tests/unsupported_ops.py .`. Re-run it after adding an opcode. If a shader fails with "unsupported opcode N" (decoder) or "Unknown statement: X" (decompiler), look the opcode up here first.
 
 - **Not decoded.** The decoder throws "unsupported opcode N".

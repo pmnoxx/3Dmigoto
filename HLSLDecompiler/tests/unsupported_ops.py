@@ -23,3 +23,10 @@ ok = lambda n: not n.startswith('OPCODE_RESERVED')
 fmt = lambda ns: ' '.join(f'{n[7:].lower()}({val[n]})' for n in ns)
 print('NOT DECODED:', fmt(n for n in names if ok(n) and n not in decl and n not in ins))
 print('DECODED, NO DECOMPILER CASE:', fmt(n for n in names if ok(n) and n in ins and n not in hl))
+# D3D11.2 tiled-resource opcodes 219-234 are not in tokens.h; count them as missing.
+tiled = 16
+real = [n for n in names if ok(n)]
+dec_n = sum(n in decl or n in ins for n in real)
+full_n = sum(n in decl or (n in ins and n in hl) for n in real)
+total = len(real) + tiled
+print(f'COVERAGE: {total} opcodes, decoded {dec_n} ({100*dec_n/total:.1f}%), decoded+decompiled {full_n} ({100*full_n/total:.1f}%)')
