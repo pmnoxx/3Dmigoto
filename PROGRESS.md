@@ -4,6 +4,40 @@ Goal: IXION CSOs (`tmp/tasks/ixion_renodx/decompiled`, 3558 shaders: ps_4_0, ps_
 and recompile to working .cso. Tools in `HLSLDecompiler/tests/`: `roundtrip.py` (decompile + fxc),
 `functional.py` + `cs_runner/` (run original vs recompiled CS on WARP, compare UAVs).
 
+## Bug hunt and open work (2026-11-28)
+
+- Fixed: the legacy `gather4_po` always emitted `.Gather`, so Green/Blue/Alpha with a programmable offset read the red channel. It now uses `GatherMethod`, like `gather4`. Test: `gather_po_chan`.
+- New `misc_ops` test, already passing: raw buffer Load2/Load3/Store3/Store4, groupshared memory and a barrier, sincos, f16 conversions, round_ne/ni/pi/z, rcp/rsq/exp/log, loop with break/continue, switch with shared cases.
+- 23 of the 25 unit tests are exact with stripped and with reflected inputs. Two tests fail on purpose and mark the open work below.
+
+### Known bugs (low priority)
+
+IXION uses neither of these: all 3,558 of its shaders decompile, and both bugs make the decompiler stop with an error. Fix them only if a game needs them. Games rarely use doubles because they are slow.
+
+- **`msad` (opcode 213) is not decoded.** `msad4` therefore fails with "unsupported opcode 213" ([decode.cpp](BinaryDecompiler/decode.cpp), `case OPCODE_MSAD` falls into `default`). Test: `msad`.
+  - The decoder needs the generic 4-operand form.
+  - The emitter needs an exact per-lane HLSL form. fxc expands `msad4` into bfi/ushr plus `msad`, so a single `msad` lane has no direct HLSL intrinsic. It must be written as an exact equivalent: a sum of per-byte `abs` differences that skips reference bytes equal to 0, plus the accumulator.
+- **Double ops are not decompiled.** The run stops at "Unknown statement: ftod". Missing: ftod, dtof, dadd, dmul, dmax, dmin, deq, dlt, dge, dmovc, and probably dmov, dne, ddiv, drcp, dfma. Doubles span two 32-bit lanes (xy, zw), so the emitter must pack them with `asdouble(lo, hi)` and unpack them with `asuint(d, lo, hi)` on the uint temps. Test: `doubles`.
+- Not re-run: the IXION sweep on the final build.
+
+### Unsupported DXBC opcodes
+
+This list compares the opcode enum in `tokens.h` with the case labels in `decode.cpp` and `DecompileHLSL.cpp`. The script that builds it is [tests/unsupported_ops.py](HLSLDecompiler/tests/unsupported_ops.py), run as `python -I HLSLDecompiler/tests/unsupported_ops.py .`. Re-run it after adding an opcode. If a shader fails with "unsupported opcode N" (decoder) or "Unknown statement: X" (decompiler), look the opcode up here first.
+
+- **Not decoded.** The decoder throws "unsupported opcode N".
+  - `umad` (82): the decompiler already handles it, but decode.cpp has no case for it. FXC emits `imad` for unsigned multiply-add, so FXC output does not use `umad`. Shaders from other compilers might.
+  - `call` (4): only `callc` is decoded. `call` appears with subroutines, for example `[call]` or interface code.
+  - `msad` (213): test `msad`.
+  - `dtoi` (214), `dtou` (215), `itod` (216), `utod` (217): double conversions.
+  - `abort` (207), `debug_break` (208): debug-only.
+  - `dcl_hs_join_phase_instance_count` (154): hull shaders.
+- **Decoded but no decompiler case.** These end in "Unknown statement" or produce no code.
+  - Doubles: dadd(191), dmax(192), dmin(193), dmul(194), deq(195), dge(196), dlt(197), dne(198), dmov(199), dmovc(200), ftod(202), ddiv(210), dfma(211), drcp(212). Test: `doubles`.
+  - Hull shader phases: hs_control_point_phase(114), hs_fork_phase(115), hs_join_phase(116), dcl_hs_fork_phase_instance_count(153).
+  - `interface_call` (120): dynamic shader linkage.
+  - `customdata` (53): this covers the immediate constant buffer (handled elsewhere) and comment or debug data blocks. Shown for completeness only.
+- Limit: an opcode with a case label counts as supported. A wrong translation, as with `gather4_po` before its fix, only shows up in a unit test.
+
 ## Typed temps and texture ops (2026-11-28)
 
 - Float temps are now `float4 rN` and int temps `uint4 rNu`. The split is per web of connected reads and writes, which removes most `asuint`/`asfloat` casts.

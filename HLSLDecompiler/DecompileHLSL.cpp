@@ -8427,7 +8427,7 @@ public:
 						sscanf_s(op4, "t%d.", &textureId);
 						sscanf_s(op5, "s%d", &samplerId);
 						truncateTexturePos(op2, mTextureType[textureId].c_str());
-						sprintf(buffer, "  %s = %s.Gather(%s, %s, %s)%s;\n", writeTarget(op1), mTextureNames[textureId].c_str(), 
+						sprintf(buffer, "  %s = %s.%s(%s, %s, %s)%s;\n", writeTarget(op1), mTextureNames[textureId].c_str(), GatherMethod(instr->asOperands[4]),
 							mSamplerNames[samplerId].c_str(), ci(op2).c_str(), ("(int2)" + Expr(instr->asOperands[2], lanesN(2), W_UBITS, iNr)).c_str(), strrchr(op4, '.'));
 						appendOutput(buffer);
 						removeBoolean(op1);
