@@ -31,6 +31,14 @@ This list compares the opcode enum in `tokens.h` with the case labels in `decode
   - `dtoi` (214), `dtou` (215), `itod` (216), `utod` (217): double conversions.
   - `abort` (207), `debug_break` (208): debug-only.
   - `dcl_hs_join_phase_instance_count` (154): hull shaders.
+  - **D3D11.2 tiled-resource opcodes (218–235).** These are missing from the `tokens.h` enum, so the script cannot list them. HLSL emits them for the `out uint status` overloads of Sample/Gather/Load and for `CheckAccessFullyMapped(status)`, which FXC accepts in cs_5_0 and ps_5_0. Verified: `tx.SampleLevel(smp, uv, 0, int2(0, 0), st)` fails with "unsupported opcode 228". The numbering follows `d3d11TokenizedProgramFormat.hpp`:
+    - 219 gather4_feedback, 220 gather4_c_feedback, 221 gather4_po_feedback, 222 gather4_po_c_feedback
+    - 223 ld_feedback, 224 ld_ms_feedback, 225 ld_uav_typed_feedback, 226 ld_raw_feedback, 227 ld_structured_feedback
+    - 228 sample_l_feedback, 229 sample_c_lz_feedback
+    - 230 sample_clamp_feedback, 231 sample_b_clamp_feedback, 232 sample_d_clamp_feedback, 233 sample_c_clamp_feedback (the `clamp` overloads. They use these opcodes even without status, with a `null` status dest. Verified: SampleGrad with clamp gives `sample_d_cl_s` and "unsupported opcode 232")
+    - 234 check_access_fully_mapped
+    - 218 and 235 are reserved.
+    - To add them: extend the enum after `OPCODE_RESERVED_11_1`, then decode each like the op without feedback plus one extra status dest operand (the second operand). Emit the HLSL overload with an `out uint` status, and emit `CheckAccessFullyMapped`.
 - **Decoded but no decompiler case.** These end in "Unknown statement" or produce no code.
   - Doubles: dadd(191), dmax(192), dmin(193), dmul(194), deq(195), dge(196), dlt(197), dne(198), dmov(199), dmovc(200), ftod(202), ddiv(210), dfma(211), drcp(212). Test: `doubles`.
   - Hull shader phases: hs_control_point_phase(114), hs_fork_phase(115), hs_join_phase(116), dcl_hs_fork_phase_instance_count(153).
