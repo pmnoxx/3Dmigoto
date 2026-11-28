@@ -776,6 +776,7 @@ static uint32_t DecodeImmediateAddressOffset(IMMEDIATE_ADDRESS_OFFSET_COORD eCoo
 
 // UAV access scope flags
 static const uint32_t GLOBALLY_COHERENT_ACCESS = 0x00010000;
+static const uint32_t UAV_ORDER_PRESERVING_COUNTER = 0x00800000;
 static uint32_t DecodeAccessCoherencyFlags(uint32_t ui32Token)
 {
     return ui32Token & 0x00010000;

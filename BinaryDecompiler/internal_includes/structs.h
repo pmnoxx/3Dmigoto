@@ -127,6 +127,8 @@ struct Declaration
     {
         uint32_t ui32GloballyCoherentAccess;
         uint32_t ui32BufferSize;
+		uint32_t ui32StructureStride;
+		bool bOrderPreservingCounter;
 		uint8_t bCounter;
 		RESOURCE_RETURN_TYPE Type;
     } sUAV;

@@ -1,0 +1,8 @@
+# 3DMigoto shader round trips
+
+- [Progress and validation](PROGRESS.md)
+- [FXC temporary register repro and DXBC evidence](notes/re_index.md)
+- [Typed buffer index regression](HLSLDecompiler/tests/unit/typed_buffer_index.cs_5_0.hlsl)
+- [Immediate constant words regression](HLSLDecompiler/tests/unit/constant_words.cs_5_0.hlsl)
+- [Multisample load regression](HLSLDecompiler/tests/unit/multisample_load.cs_5_0.hlsl)
+- [Consecutive add and MAD coverage](HLSLDecompiler/tests/unit/add_rounding.cs_5_0.hlsl)

@@ -672,7 +672,9 @@ const uint32_t* DecodeDeclaration(Shader* psShader, const uint32_t* pui32Token, 
             psDecl->sUAV.ui32GloballyCoherentAccess = DecodeAccessCoherencyFlags(*pui32Token);
 			psDecl->sUAV.bCounter = 0;
 			psDecl->sUAV.ui32BufferSize = 0;
-            DecodeOperand(pui32Token+ui32OperandOffset, &psDecl->asOperands[0]);
+			psDecl->sUAV.bOrderPreservingCounter = (*pui32Token & UAV_ORDER_PRESERVING_COUNTER) != 0;
+			ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psDecl->asOperands[0]);
+			psDecl->sUAV.ui32StructureStride = pui32Token[ui32OperandOffset];
 			
             // Upstream dropped the 'if' here when they reworked
             // StructuredBuffers, leading to a NULL pointer dereference on
@@ -685,7 +687,8 @@ const uint32_t* DecodeDeclaration(Shader* psShader, const uint32_t* pui32Token, 
             if (GetResourceFromBindingPoint(RGROUP_UAV, psDecl->asOperands[0].ui32RegisterNumber, psShader->sInfo, &psBinding))
             {
                     GetConstantBufferFromBindingPoint(RGROUP_UAV, psBinding->ui32BindPoint, psShader->sInfo, &psBuffer);
-                    psDecl->sUAV.ui32BufferSize = psBuffer->ui32TotalSizeInBytes;
+                    if (psBuffer)
+                        psDecl->sUAV.ui32BufferSize = psBuffer->ui32TotalSizeInBytes;
                     switch(psBinding->eType)
                     {
                     case RTYPE_UAV_RWSTRUCTURED_WITH_COUNTER:
@@ -962,7 +965,6 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
 		case OPCODE_ISHL:
 		case OPCODE_ISHR:
 		case OPCODE_LD:
-		case OPCODE_IMUL:
 		case OPCODE_ILT:
         case OPCODE_INE:
         case OPCODE_UGE:
@@ -997,6 +999,10 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
         case OPCODE_MOVC:
 		case OPCODE_IMAD:
 		case OPCODE_UDIV:
+		case OPCODE_IMUL:	// imul/umul hi, lo, a, b
+		case OPCODE_UMUL:
+		case OPCODE_UADDC:
+		case OPCODE_USUBB:
         case OPCODE_LOD:
         case OPCODE_SAMPLE:
         case OPCODE_GATHER4:
@@ -1098,6 +1104,7 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
 			ui32TokenLength = pui32Token[1];
 			break;
 		}
+        case OPCODE_BUFINFO:
         case OPCODE_EVAL_CENTROID:
         {
             psInst->ui32NumOperands = 2;

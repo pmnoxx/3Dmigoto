@@ -204,3 +204,8 @@ $RECYCLE.BIN/
 #
 # There's a great collection of .gitignore templates here:
 # https://github.com/github/gitignore
+
+# Decompiler test outputs
+/disassembly/
+__pycache__/
+/HLSLDecompiler/tests/cs_runner/cs_runner.exe

@@ -4,6 +4,7 @@
 #include "stdafx.h"
 
 #include <iostream>     // console output
+#include <algorithm>
 
 #include <D3Dcompiler.h>
 #include "DecompileHLSL.h"
@@ -27,9 +28,25 @@ static void PrintHelp(int argc, char *argv[])
 	LogInfo("  -D, --decompile\n");
 	LogInfo("\t\t\tDecompile binary shaders with 3DMigoto's decompiler\n");
 
-	// We can do this via fxc easily enough for now, and would need to pass in the shader model:
-	// LogInfo("  -C, --compile\n");
-	// LogInfo("\t\t\tCompile binary shaders with Microsoft's compiler\n");
+	LogInfo("  -C, --compile\n");
+	LogInfo("\t\t\tCompile HLSL to a binary shader (.cso) with Microsoft's compiler.\n");
+	LogInfo("\t\t\tThe shader model comes from --target or from a name like foo.ps_5_0.hlsl\n");
+
+	LogInfo("  -T, --target MODEL\n");
+	LogInfo("\t\t\tShader model to compile for, e.g. ps_5_0 (default: from the file name)\n");
+
+	LogInfo("  -E, --entry NAME\n");
+	LogInfo("\t\t\tEntry point to compile (default: main)\n");
+
+	LogInfo("  -O0, -O1, -O2, -O3\n");
+	LogInfo("\t\t\tOptimisation level when compiling (default: -O1, the same as fxc)\n");
+
+	LogInfo("  --compare\n");
+	LogInfo("\t\t\tWith --compile: compare the result against the existing .cso of the same\n");
+	LogInfo("\t\t\tname (or --reference) section by section instead of writing it\n");
+
+	LogInfo("  --reference FILE\n");
+	LogInfo("\t\t\tBinary shader to compare against with --compare\n");
 
 	LogInfo("  -d, --disassemble, --disassemble-flugan\n");
 	LogInfo("\t\t\tDisassemble binary shaders with Flugan's disassembler\n");
@@ -53,9 +70,10 @@ static void PrintHelp(int argc, char *argv[])
 	LogInfo("  --copy-reflection FILE\n");
 	LogInfo("\t\t\t\tCopy reflection & signature sections from FILE when assembling");
 
-	// TODO (at the moment we always force):
-	// LogInfo("  -f, --force\n");
-	// LogInfo("\t\t\tOverwrite existing files\n");
+	// Only --compile honours this so far, since its output would otherwise
+	// replace the original game shader the HLSL was decompiled from:
+	LogInfo("  -f, --force\n");
+	LogInfo("\t\t\tAllow --compile to overwrite an existing .cso\n");
 
 	// Call this validate not verify, because it's impossible to machine
 	// verify the decompiler:
@@ -93,6 +111,11 @@ static struct {
 	std::string reflection_reference;
 	bool assemble;
 	bool force;
+	std::string target;
+	std::string entry = "main";
+	UINT optimisation = D3DCOMPILE_OPTIMIZATION_LEVEL1;
+	bool compare;
+	std::string compare_reference;
 	bool validate;
 	bool lenient;
 	bool stop;
@@ -129,10 +152,48 @@ void parse_args(int argc, char *argv[])
 				args.decompile = true;
 				continue;
 			}
-			// if (!strcmp(arg, "-C") || !strcmp(arg, "--compile")) {
-			// 	args.compile = true;
-			// 	continue;
-			// }
+			if (!strcmp(arg, "-C") || !strcmp(arg, "--compile")) {
+				args.compile = true;
+				continue;
+			}
+			if (!strcmp(arg, "-T") || !strcmp(arg, "--target")) {
+				if (++i >= argc)
+					PrintHelp(argc, argv);
+				args.target = argv[i];
+				continue;
+			}
+			if (!strcmp(arg, "-E") || !strcmp(arg, "--entry")) {
+				if (++i >= argc)
+					PrintHelp(argc, argv);
+				args.entry = argv[i];
+				continue;
+			}
+			if (!strcmp(arg, "-O0")) {
+				args.optimisation = D3DCOMPILE_OPTIMIZATION_LEVEL0;
+				continue;
+			}
+			if (!strcmp(arg, "-O1")) {
+				args.optimisation = D3DCOMPILE_OPTIMIZATION_LEVEL1;
+				continue;
+			}
+			if (!strcmp(arg, "-O2")) {
+				args.optimisation = D3DCOMPILE_OPTIMIZATION_LEVEL2;
+				continue;
+			}
+			if (!strcmp(arg, "-O3")) {
+				args.optimisation = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+				continue;
+			}
+			if (!strcmp(arg, "--compare")) {
+				args.compare = true;
+				continue;
+			}
+			if (!strcmp(arg, "--reference")) {
+				if (++i >= argc)
+					PrintHelp(argc, argv);
+				args.compare_reference = argv[i];
+				continue;
+			}
 			if (!strcmp(arg, "-d") || !strcmp(arg, "--disassemble") || !strcmp(arg, "--disassemble-flugan")) {
 				args.disassemble_flugan = true;
 				continue;
@@ -164,10 +225,10 @@ void parse_args(int argc, char *argv[])
 				args.assemble = true;
 				continue;
 			}
-			// if (!strcmp(arg, "-f") || !strcmp(arg, "--force")) {
-			// 	args.force = true;
-			// 	continue;
-			// }
+			if (!strcmp(arg, "-f") || !strcmp(arg, "--force")) {
+				args.force = true;
+				continue;
+			}
 			if (!strcmp(arg, "-V") || !strcmp(arg, "--validate")) {
 				args.validate = true;
 				continue;
@@ -199,6 +260,13 @@ void parse_args(int argc, char *argv[])
 		LogInfo("No action specified\n");
 		PrintHelp(argc, argv); // Does not return
 	}
+
+	if ((args.compare || !args.compare_reference.empty()) && !args.compile) {
+		LogInfo("--compare and --reference require --compile\n");
+		PrintHelp(argc, argv); // Does not return
+	}
+	if (!args.compare_reference.empty())
+		args.compare = true;
 
 }
 
@@ -526,6 +594,144 @@ static int WriteOutput(string const *in_filename, char const *extension, string 
 	return EXIT_SUCCESS;
 }
 
+// Takes the shader model from a 3DMigoto / RenoDX style file name such as
+// 0x12345678.ps_5_0.hlsl or ShaderName_0x12345678.cs_5_0.hlsl
+static string ShaderModelFromFilename(string const *filename)
+{
+	size_t slash = filename->find_last_of("\\/");
+	string name = filename->substr(slash == string::npos ? 0 : slash + 1);
+	size_t ext = name.rfind('.');
+	if (ext == string::npos || ext == 0)
+		return "";
+	size_t start = name.rfind('.', ext - 1);
+	string model = name.substr(start == string::npos ? 0 : start + 1, ext - (start == string::npos ? 0 : start + 1));
+	if (model.size() != 6 || model[2] != '_' || model[4] != '_' || !isdigit(model[3]) || !isdigit(model[5]))
+		return "";
+	return model;
+}
+
+static HRESULT Compile(vector<char> const *hlsl, string const *filename, string const *model, vector<char> *bytecode)
+{
+	ID3DBlob *pBytecode = NULL;
+	ID3DBlob *pErrorMsgs = NULL;
+
+	// Passing the real file name lets the standard include handler resolve
+	// #include directives relative to the shader being compiled:
+	HRESULT hr = D3DCompile(hlsl->data(), hlsl->size(), filename->c_str(), 0, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+		args.entry.c_str(), model->c_str(), args.optimisation, 0, &pBytecode, &pErrorMsgs);
+
+	if (pErrorMsgs && LogFile) { // Check LogFile so the fwrite doesn't crash
+		LogInfo("--------------------------------------------- BEGIN ---------------------------------------------\n");
+		fwrite(pErrorMsgs->GetBufferPointer(), 1, pErrorMsgs->GetBufferSize() - 1, LogFile);
+		LogInfo("---------------------------------------------- END ----------------------------------------------\n");
+	}
+	if (pErrorMsgs)
+		pErrorMsgs->Release();
+
+	if (FAILED(hr) || !pBytecode) {
+		LogInfo("    compilation failed. Error: %x\n", hr);
+		if (pBytecode)
+			pBytecode->Release();
+		return FAILED(hr) ? hr : E_FAIL;
+	}
+
+	char *data = static_cast<char*>(pBytecode->GetBufferPointer());
+	bytecode->assign(data, data + pBytecode->GetBufferSize());
+	pBytecode->Release();
+	return S_OK;
+}
+
+struct dxbc_section {
+	string name;
+	const unsigned char *data;
+	uint32_t size;
+};
+
+// Returns false if the blob is not a well formed DXBC container
+static bool ListSections(vector<char> const *shader, vector<dxbc_section> *sections)
+{
+	size_t size = shader->size();
+	if (size < sizeof(struct dxbc_header))
+		return false;
+	auto header = (struct dxbc_header*)shader->data();
+	if (memcmp(header->signature, "DXBC", 4) || header->num_sections > 64
+			|| size < sizeof(struct dxbc_header) + header->num_sections * sizeof(uint32_t))
+		return false;
+	auto offsets = (uint32_t*)(shader->data() + sizeof(struct dxbc_header));
+	for (uint32_t i = 0; i < header->num_sections; i++) {
+		if (offsets[i] > size || size - offsets[i] < sizeof(struct section_header))
+			return false;
+		auto section = (struct section_header*)(shader->data() + offsets[i]);
+		if (section->size > size - offsets[i] - sizeof(struct section_header))
+			return false;
+		sections->push_back({string(section->signature, 4),
+			(unsigned char*)section + sizeof(struct section_header), section->size});
+	}
+	return true;
+}
+
+// Compares a freshly compiled shader with a reference binary. Sections that
+// only describe the shader (resource names, statistics, debug info) are
+// reported but do not fail the comparison, since a decompiled shader cannot
+// reproduce the original variable names.
+static int CompareShaders(vector<char> const *compiled, vector<char> const *reference)
+{
+	if (*compiled == *reference) {
+		LogInfo("    identical to reference (%Iu bytes)\n", reference->size());
+		return EXIT_SUCCESS;
+	}
+
+	vector<dxbc_section> new_sections, ref_sections;
+	if (!ListSections(compiled, &new_sections) || !ListSections(reference, &ref_sections)) {
+		LogInfo("\n*** Compare failed: reference is not a valid DXBC shader\n");
+		return EXIT_FAILURE;
+	}
+
+	auto informational = [](string const &name) {
+		return name == "RDEF" || name == "STAT" || name == "SDBG" || name == "SPDB";
+	};
+	// SHDR and SHEX hold the same bytecode token stream:
+	auto same_kind = [](string const &a, string const &b) {
+		return a == b || ((a == "SHDR" || a == "SHEX") && (b == "SHDR" || b == "SHEX"));
+	};
+
+	int rc = EXIT_SUCCESS;
+	for (auto const &ref : ref_sections) {
+		auto match = find_if(new_sections.begin(), new_sections.end(),
+			[&](dxbc_section const &s) { return same_kind(s.name, ref.name); });
+		const char *note = informational(ref.name) ? " (informational)" : "";
+		if (match == new_sections.end()) {
+			LogInfo("    %s: missing from compiled shader%s\n", ref.name.c_str(), note);
+			if (!*note)
+				rc = EXIT_FAILURE;
+			continue;
+		}
+		uint32_t common = min(ref.size, match->size);
+		uint32_t diff = 0;
+		while (diff < common && ref.data[diff] == match->data[diff])
+			diff++;
+		if (diff == common && ref.size == match->size) {
+			LogInfo("    %s: identical (%u bytes)\n", ref.name.c_str(), ref.size);
+			continue;
+		}
+		LogInfo("    %s: differs at +0x%04x (reference %u bytes, compiled %u bytes)%s\n",
+			ref.name.c_str(), diff, ref.size, match->size, note);
+		if (!*note)
+			rc = EXIT_FAILURE;
+	}
+	for (auto const &compiled_section : new_sections) {
+		if (none_of(ref_sections.begin(), ref_sections.end(),
+				[&](dxbc_section const &s) { return same_kind(s.name, compiled_section.name); }))
+			LogInfo("    %s: only in compiled shader\n", compiled_section.name.c_str());
+	}
+
+	if (rc)
+		LogInfo("\n*** Compiled shader does not match the reference\n");
+	else
+		LogInfo("    bytecode and signatures match the reference\n");
+	return rc;
+}
+
 static int process(string const *filename)
 {
 	HRESULT hret;
@@ -606,6 +812,36 @@ static int process(string const *filename)
 		if (WriteOutput(filename, ".hlsl", &output))
 			return EXIT_FAILURE;
 
+	}
+
+	if (args.compile) {
+		model = args.target.empty() ? ShaderModelFromFilename(filename) : args.target;
+		if (model.empty()) {
+			LogInfo("    Cannot tell the shader model of %s, pass --target\n", filename->c_str());
+			return EXIT_FAILURE;
+		}
+		LogInfo("Compiling %s as %s...\n", filename->c_str(), model.c_str());
+		vector<char> bytecode;
+		if (FAILED(Compile(&srcData, filename, &model, &bytecode)))
+			return EXIT_FAILURE;
+
+		string cso_filename = filename->substr(0, filename->rfind(".")) + ".cso";
+		if (args.compare) {
+			string const &reference_filename = args.compare_reference.empty() ? cso_filename : args.compare_reference;
+			vector<char> reference;
+			if (ReadInput(&reference, &reference_filename))
+				return EXIT_FAILURE;
+			LogInfo("    comparing with %s\n", reference_filename.c_str());
+			return CompareShaders(&bytecode, &reference);
+		}
+
+		if (!args.force && GetFileAttributesA(cso_filename.c_str()) != INVALID_FILE_ATTRIBUTES) {
+			LogInfo("    %s already exists, pass --force to overwrite it\n", cso_filename.c_str());
+			return EXIT_FAILURE;
+		}
+		output = string(bytecode.begin(), bytecode.end());
+		if (WriteOutput(filename, ".cso", &output))
+			return EXIT_FAILURE;
 	}
 
 	return EXIT_SUCCESS;
